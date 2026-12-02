@@ -31,6 +31,7 @@ jobs:
         submodules: 'recursive'
         fetch-depth: '0'
 
+    # Pull latest upstream changes
     - name: Sync latest changes from upstream PattNG
       run: |
         git config --global user.email "action@github.com"
@@ -41,6 +42,7 @@ jobs:
         echo "Default upstream branch is: $UPSTREAM_BRANCH"
         git merge upstream/$UPSTREAM_BRANCH -m "Auto sync upstream" --allow-unrelated-histories || git reset --hard upstream/$UPSTREAM_BRANCH
 
+    # Determine tag: manual input or auto-generate based on UTC timestamp
     - name: Determine Release Tag
       id: determine_tag
       run: |
@@ -53,6 +55,7 @@ jobs:
         echo "tag=$FINAL_TAG" >> $GITHUB_OUTPUT
         echo "FINAL_TAG=$FINAL_TAG" >> $GITHUB_ENV
 
+    # Initialize submodules and fallback clones
     - name: Initialize nested submodules
       run: |
         git config --global url."https://github.com/".insteadOf git@github.com:
@@ -68,7 +71,7 @@ jobs:
           git clone --depth 1 --recursive https://github.com/heiher/hev-socks5-tunnel.git hev-socks5-tunnel
         fi
 
-        # Ensure aether and its internal submodules exist
+        # Ensure aether and its submodules exist
         if [ ! -d "aether/aether" ] || [ -z "$(ls -A aether/aether 2>/dev/null)" ]; then
           echo "aether/aether missing. Cloning Aether recursively..."
           rm -rf aether
@@ -80,6 +83,12 @@ jobs:
           echo "AndroidLibXrayLite missing. Cloning directly..."
           rm -rf AndroidLibXrayLite
           git clone https://github.com/patterniha/AndroidLibXrayLite.git AndroidLibXrayLite
+        else
+          echo "Updating AndroidLibXrayLite..."
+          pushd AndroidLibXrayLite
+          git fetch origin main || true
+          git checkout origin/main || true
+          popd
         fi
 
     - name: Setup Android SDK
@@ -189,6 +198,26 @@ jobs:
         path: ${{ github.workspace }}/libs-pt
         key: pt-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('aether/pt-build.sh') }}-${{ hashFiles('compile-pt.sh') }}
 
+    # Locally compile libv2ray.aar from AndroidLibXrayLite sources using gomobile
+    - name: Compile libv2ray.aar from source
+      run: |
+        echo "Installing gomobile..."
+        go install golang.org/x/mobile/cmd/gomobile@latest
+        export PATH=$PATH:$(go env GOPATH)/bin
+        export ANDROID_NDK_HOME=$NDK_HOME
+
+        pushd AndroidLibXrayLite
+        mkdir -p assets data
+        bash gen_assets.sh download
+        cp -v data/*.dat assets/
+        gomobile init
+        go mod tidy
+        gomobile bind -v -androidapi 29 -trimpath -ldflags='-s -w -buildid= -checklinkname=0' ./
+
+        mkdir -p ${{ github.workspace }}/V2rayNG/app/libs/
+        cp -v libv2ray.aar ${{ github.workspace }}/V2rayNG/app/libs/
+        popd
+
     - name: Stage the native libraries
       run: |
         cp -r ${{ github.workspace }}/libs ${{ github.workspace }}/V2rayNG/app
@@ -199,22 +228,6 @@ jobs:
     - name: Fetch the Psiphon server list
       run: |
         bash fetch-psiphon-servers.sh
-
-    - name: Fetch AndroidLibXrayLite tag
-      run: |
-        pushd AndroidLibXrayLite
-        CURRENT_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v25.9.11")
-        echo "Target AndroidLibXrayLite tag: $CURRENT_TAG"
-        echo "CURRENT_TAG=$CURRENT_TAG" >> $GITHUB_ENV
-        popd
-
-    - name: Download libv2ray prebuilt binary
-      uses: robinraju/release-downloader@v1.13
-      with:
-        repository: 'patterniha/AndroidLibXrayLite'
-        tag: ${{ env.CURRENT_TAG }}
-        fileName: 'libv2ray.aar'
-        out-file-path: V2rayNG/app/libs/
 
     - name: Setup Java
       uses: actions/setup-java@v6
@@ -317,7 +330,7 @@ jobs:
         with:
           path: release
 
-      - name: Sign APK files
+      - name: Sign APK files (Optional)
         run: |
           mkdir -p release-files
           find release -type f -name '*.apk' | while read apk; do
@@ -341,7 +354,7 @@ jobs:
           file: release-files/*
           tag: ${{ needs.build.outputs.release_tag }}
           release_name: PattNG v${{ needs.build.outputs.release_tag }}
-          body: "Automated build of PattNG."
+          body: "Automated build of PattNG with locally compiled libv2ray core."
           target_commit: ${{ github.sha }}
           file_glob: true
           prerelease: true
