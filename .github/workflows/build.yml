@@ -31,7 +31,6 @@ jobs:
         submodules: 'recursive'
         fetch-depth: '0'
 
-    # Step to pull latest source changes directly from original upstream PattNG repo
     - name: Sync latest changes from upstream PattNG
       run: |
         git config --global user.email "action@github.com"
@@ -42,7 +41,6 @@ jobs:
         echo "Default upstream branch is: $UPSTREAM_BRANCH"
         git merge upstream/$UPSTREAM_BRANCH -m "Auto sync upstream" --allow-unrelated-histories || git reset --hard upstream/$UPSTREAM_BRANCH
 
-    # Determine tag: use user input, or auto-generate based on UTC timestamp
     - name: Determine Release Tag
       id: determine_tag
       run: |
@@ -55,7 +53,6 @@ jobs:
         echo "tag=$FINAL_TAG" >> $GITHUB_OUTPUT
         echo "FINAL_TAG=$FINAL_TAG" >> $GITHUB_ENV
 
-    # Initialize submodules and fallback clones for recursive dependencies
     - name: Initialize nested submodules
       run: |
         git config --global url."https://github.com/".insteadOf git@github.com:
@@ -71,24 +68,18 @@ jobs:
           git clone --depth 1 --recursive https://github.com/heiher/hev-socks5-tunnel.git hev-socks5-tunnel
         fi
 
-        # Ensure aether and its internal submodule aether/aether exist
+        # Ensure aether and its internal submodules exist
         if [ ! -d "aether/aether" ] || [ -z "$(ls -A aether/aether 2>/dev/null)" ]; then
           echo "aether/aether missing. Cloning Aether recursively..."
           rm -rf aether
           git clone --recursive -b main https://github.com/patterniha/Aether.git aether || git clone --recursive https://github.com/patterniha/Aether.git aether
         fi
 
-        # Ensure AndroidLibXrayLite exists and is updated to latest main
+        # Ensure AndroidLibXrayLite exists
         if [ ! -d "AndroidLibXrayLite/.git" ]; then
           echo "AndroidLibXrayLite missing. Cloning directly..."
           rm -rf AndroidLibXrayLite
           git clone https://github.com/patterniha/AndroidLibXrayLite.git AndroidLibXrayLite
-        else
-          echo "Updating AndroidLibXrayLite to latest main..."
-          pushd AndroidLibXrayLite
-          git fetch origin main || true
-          git checkout origin/main || true
-          popd
         fi
 
     - name: Setup Android SDK
@@ -96,7 +87,7 @@ jobs:
       with:
         log-accepted-android-sdk-licenses: false
         cmdline-tools-version: '14742923'
-        packages: 'platforms;android-37.0 build-tools;37.0.0 platform-tools'
+        packages: 'platforms;android-37.1 build-tools;37.0.0 platform-tools'
 
     - name: Install NDK
       run: |
@@ -120,7 +111,7 @@ jobs:
       if: steps.cache-libhevtun-restore.outputs.cache-hit != 'true'
       run: |
         bash compile-hevtun.sh
-    
+
     - name: Save libhevtun
       if: steps.cache-libhevtun-restore.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
@@ -160,27 +151,6 @@ jobs:
         go-version: ${{ env.GO_VERSION }}
         cache: false
 
-    # Tor's bridges run through a pluggable transport: lyrebird
-    - name: Restore cached pluggable transport
-      id: cache-pt-restore
-      uses: actions/cache/restore@v6
-      with:
-        path: ${{ github.workspace }}/libs-pt
-        key: pt-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('aether/pt-build.sh') }}-${{ hashFiles('compile-pt.sh') }}
-
-    - name: Build the pluggable transport
-      if: steps.cache-pt-restore.outputs.cache-hit != 'true'
-      run: |
-        bash compile-pt.sh
-
-    - name: Save the pluggable transport
-      if: steps.cache-pt-restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
-      with:
-        path: ${{ github.workspace }}/libs-pt
-        key: pt-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('aether/pt-build.sh') }}-${{ hashFiles('compile-pt.sh') }}
-
-    # Psiphon tunnel client build
     - name: Restore cached Psiphon client
       id: cache-psiphon-restore
       uses: actions/cache/restore@v6
@@ -200,25 +170,24 @@ jobs:
         path: ${{ github.workspace }}/libs-psiphon
         key: psiphon-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('aether/psiphon-build.sh') }}-${{ hashFiles('compile-psiphon.sh') }}
 
-    # Compile libv2ray.aar from AndroidLibXrayLite sources using gomobile
-    - name: Compile libv2ray.aar from source
+    - name: Restore cached pluggable transport
+      id: cache-pt-restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/libs-pt
+        key: pt-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('aether/pt-build.sh') }}-${{ hashFiles('compile-pt.sh') }}
+
+    - name: Build the pluggable transport
+      if: steps.cache-pt-restore.outputs.cache-hit != 'true'
       run: |
-        echo "Installing gomobile..."
-        go install golang.org/x/mobile/cmd/gomobile@latest
-        export PATH=$PATH:$(go env GOPATH)/bin
-        export ANDROID_NDK_HOME=$NDK_HOME
+        bash compile-pt.sh
 
-        pushd AndroidLibXrayLite
-        mkdir -p assets data
-        bash gen_assets.sh download
-        cp -v data/*.dat assets/
-        gomobile init
-        go mod tidy
-        gomobile bind -v -androidapi 29 -trimpath -ldflags='-s -w -buildid= -checklinkname=0' ./
-
-        mkdir -p ${{ github.workspace }}/V2rayNG/app/libs/
-        cp -v libv2ray.aar ${{ github.workspace }}/V2rayNG/app/libs/
-        popd
+    - name: Save the pluggable transport
+      if: steps.cache-pt-restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/libs-pt
+        key: pt-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('aether/pt-build.sh') }}-${{ hashFiles('compile-pt.sh') }}
 
     - name: Stage the native libraries
       run: |
@@ -231,13 +200,28 @@ jobs:
       run: |
         bash fetch-psiphon-servers.sh
 
+    - name: Fetch AndroidLibXrayLite tag
+      run: |
+        pushd AndroidLibXrayLite
+        CURRENT_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v25.9.11")
+        echo "Target AndroidLibXrayLite tag: $CURRENT_TAG"
+        echo "CURRENT_TAG=$CURRENT_TAG" >> $GITHUB_ENV
+        popd
+
+    - name: Download libv2ray prebuilt binary
+      uses: robinraju/release-downloader@v1.13
+      with:
+        repository: 'patterniha/AndroidLibXrayLite'
+        tag: ${{ env.CURRENT_TAG }}
+        fileName: 'libv2ray.aar'
+        out-file-path: V2rayNG/app/libs/
+
     - name: Setup Java
-      uses: actions/setup-java@v6.1.0
+      uses: actions/setup-java@v6
       with:
         distribution: 'temurin'
         java-version: '21'
 
-    # Keystore setup: uses repository secret if available, else generates a self-signed key
     - name: Setup Keystore
       id: android_keystore
       run: |
@@ -250,7 +234,7 @@ jobs:
           echo "alias=${{ secrets.APP_KEYSTORE_ALIAS }}" >> $GITHUB_OUTPUT
           echo "key_pwd=${{ secrets.APP_KEY_PASSWORD }}" >> $GITHUB_OUTPUT
         else
-          echo "Keystore secret not provided. Generating self-signed temporary keystore..."
+          echo "Keystore secret not provided. Generating temporary keystore..."
           keytool -genkeypair -v -keystore "$KEYSTORE_PATH" -alias pattng -keyalg RSA -keysize 2048 -validity 10000 -storepass 123456 -keypass 123456 -dname "CN=PattNG, OU=App, O=Org, L=City, S=State, C=US"
           echo "filePath=$KEYSTORE_PATH" >> $GITHUB_OUTPUT
           echo "store_pwd=123456" >> $GITHUB_OUTPUT
@@ -263,7 +247,6 @@ jobs:
         cd ${{ github.workspace }}/V2rayNG
         echo "sdk.dir=${ANDROID_HOME}" > local.properties
 
-        # Fetch gradle wrapper jar if absent
         mkdir -p gradle/wrapper
         curl -fsSL "https://raw.githubusercontent.com/2dust/v2rayNG/master/V2rayNG/gradle/wrapper/gradle-wrapper.jar" -o gradle/wrapper/gradle-wrapper.jar
 
@@ -334,7 +317,7 @@ jobs:
         with:
           path: release
 
-      - name: Sign APK files (Optional)
+      - name: Sign APK files
         run: |
           mkdir -p release-files
           find release -type f -name '*.apk' | while read apk; do
@@ -358,7 +341,8 @@ jobs:
           file: release-files/*
           tag: ${{ needs.build.outputs.release_tag }}
           release_name: PattNG v${{ needs.build.outputs.release_tag }}
-          body: "Automated build of PattNG with locally compiled libv2ray core."
+          body: "Automated build of PattNG."
+          target_commit: ${{ github.sha }}
           file_glob: true
-          prerelease: false
+          prerelease: true
           overwrite: true
