@@ -121,11 +121,11 @@ jobs:
         cmdline-tools-version: '14742923'
         packages: 'platforms;android-37.1 build-tools;37.0.0 platform-tools'
 
-    # Auto-detect latest NDK version from upstream or sdkmanager
+# Auto-detect latest NDK version from upstream or sdkmanager
     - name: Resolve and Install Android NDK
       run: |
         set -euo pipefail
-        NDK_VER="$(grep -oP "NDK_VERSION:\s*['\"]?\K[0-9.]+" .github/workflows/*.yml 2>/dev/null | head -n 1 || true)"
+        NDK_VER="$(grep -hoP "NDK_VERSION:\s*['\"]?\K[0-9.]+" .github/workflows/*.yml 2>/dev/null | head -n 1 || true)"
         if [ -z "$NDK_VER" ]; then
           NDK_VER="$("$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list | grep -oP 'ndk;\K[0-9.]+' | sort -V | tail -n 1)"
         fi
@@ -135,7 +135,7 @@ jobs:
         echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VER" >> "$GITHUB_ENV"
         echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VER" >> "$GITHUB_ENV"
         sed -i "10i\\ndkVersion = \"$NDK_VER\"" ${{ github.workspace }}/V2rayNG/app/build.gradle.kts || true
-
+        
     - name: Restore cached libhevtun
       id: cache-libhevtun-restore
       uses: actions/cache/restore@v4
