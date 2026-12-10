@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release Tag (leave empty for auto-generated timestamp tag)'
+        description: 'Release Tag (leave empty for auto-detect latest upstream tag)'
         required: false
         type: string
+      prerelease:
+        description: 'Force publish as prerelease'
+        type: boolean
+        default: false
   push:
     branches:
       - master
@@ -19,41 +23,77 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       release_tag: ${{ steps.determine_tag.outputs.tag }}
+      clean_tag: ${{ steps.determine_tag.outputs.clean_tag }}
+      is_prerelease: ${{ steps.determine_tag.outputs.is_prerelease }}
     env:
       RUST_TOOLCHAIN: "stable"
-      GO_VERSION: "1.26"
+      GO_VERSION: "1.23"
       APP_ALLOW_MISSING_DEPS: "true"
 
     steps:
     - name: Checkout local repository
-      uses: actions/checkout@v7
+      uses: actions/checkout@v4
       with:
         submodules: 'recursive'
         fetch-depth: '0'
 
-    # Pull latest upstream changes
+    # Pull latest upstream changes and tags from PattNG
     - name: Sync latest changes from upstream PattNG
+      id: sync_upstream
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         git config --global user.email "action@github.com"
         git config --global user.name "GitHub Action"
         git remote add upstream https://github.com/patterniha/PattNG.git || true
-        git fetch upstream
-        UPSTREAM_BRANCH=$(git remote show upstream | sed -n '/HEAD branch/s/.*: //p')
-        echo "Default upstream branch is: $UPSTREAM_BRANCH"
-        git merge upstream/$UPSTREAM_BRANCH -m "Auto sync upstream" --allow-unrelated-histories || git reset --hard upstream/$UPSTREAM_BRANCH
+        git fetch upstream --tags --force
 
-    # Determine tag: manual input or auto-generate based on UTC timestamp
+        TARGET_TAG="${{ inputs.release_tag }}"
+        if [ -z "$TARGET_TAG" ]; then
+          # استعلام آخرین تگ رسمی منتشر شده از مخزن اصلی
+          TARGET_TAG="$(gh release view -R patterniha/PattNG --json tagName -q .tagName 2>/dev/null || true)"
+          if [ -z "$TARGET_TAG" ]; then
+            TARGET_TAG="$(git tag -l "*P*" --sort=-v:refname | head -n 1)"
+          fi
+        fi
+
+        if [ -n "$TARGET_TAG" ]; then
+          echo "Checking out upstream tag/ref: $TARGET_TAG"
+          git checkout -B build-target "$TARGET_TAG" || git checkout "$TARGET_TAG"
+        else
+          UPSTREAM_BRANCH=$(git remote show upstream | sed -n '/HEAD branch/s/.*: //p')
+          git merge upstream/$UPSTREAM_BRANCH -m "Auto sync upstream" --allow-unrelated-histories || git reset --hard upstream/$UPSTREAM_BRANCH
+        fi
+        echo "resolved_tag=$TARGET_TAG" >> "$GITHUB_OUTPUT"
+
+    # Determine tag and verify pre-release status
     - name: Determine Release Tag
       id: determine_tag
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
-        if [ -n "${{ inputs.release_tag }}" ]; then
-          FINAL_TAG="${{ inputs.release_tag }}"
-        else
-          FINAL_TAG="$(date +'%Y.%m.%d-%H%M')"
+        TAG="${{ steps.sync_upstream.outputs.resolved_tag }}"
+        if [ -z "$TAG" ]; then
+          TAG="$(date +'%Y.%m.%d-%H%M')"
         fi
-        echo "Selected release tag: $FINAL_TAG"
-        echo "tag=$FINAL_TAG" >> $GITHUB_OUTPUT
-        echo "FINAL_TAG=$FINAL_TAG" >> $GITHUB_ENV
+
+        CLEAN_TAG="${TAG#v}"
+
+        # استعلام وضعیت Pre-release از روی مخزن اصلی
+        is_prerelease="false"
+        if gh release view "$TAG" -R patterniha/PattNG >/dev/null 2>&1; then
+          is_prerelease="$(gh release view "$TAG" -R patterniha/PattNG --json isPrerelease -q .isPrerelease)"
+        fi
+
+        if [ "${{ inputs.prerelease }}" = "true" ]; then
+          is_prerelease="true"
+        fi
+
+        echo "Selected release tag: $TAG"
+        echo "tag=$TAG" >> $GITHUB_OUTPUT
+        echo "clean_tag=$CLEAN_TAG" >> $GITHUB_OUTPUT
+        echo "is_prerelease=$is_prerelease" >> $GITHUB_OUTPUT
+        echo "FINAL_TAG=$CLEAN_TAG" >> $GITHUB_ENV
 
     # Initialize submodules and fallback clones
     - name: Initialize nested submodules
@@ -64,21 +104,18 @@ jobs:
         git submodule sync --recursive || true
         git submodule update --init --recursive --force || true
 
-        # Ensure hev-socks5-tunnel exists
         if [ ! -f "hev-socks5-tunnel/build.mk" ]; then
           echo "hev-socks5-tunnel missing. Cloning directly..."
           rm -rf hev-socks5-tunnel
           git clone --depth 1 --recursive https://github.com/heiher/hev-socks5-tunnel.git hev-socks5-tunnel
         fi
 
-        # Ensure aether and its submodules exist
         if [ ! -d "aether/aether" ] || [ -z "$(ls -A aether/aether 2>/dev/null)" ]; then
           echo "aether/aether missing. Cloning Aether recursively..."
           rm -rf aether
           git clone --recursive -b main https://github.com/patterniha/Aether.git aether || git clone --recursive https://github.com/patterniha/Aether.git aether
         fi
 
-        # Ensure AndroidLibXrayLite exists
         if [ ! -d "AndroidLibXrayLite/.git" ]; then
           echo "AndroidLibXrayLite missing. Cloning directly..."
           rm -rf AndroidLibXrayLite
@@ -111,19 +148,18 @@ jobs:
 
     - name: Restore cached libhevtun
       id: cache-libhevtun-restore
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@v4
       with:
         path: ${{ github.workspace }}/libs
         key: libhevtun-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('.git/modules/hev-socks5-tunnel/HEAD') }}-${{ hashFiles('compile-hevtun.sh') }}
 
     - name: Build libhevtun
       if: steps.cache-libhevtun-restore.outputs.cache-hit != 'true'
-      run: |
-        bash compile-hevtun.sh
+      run: bash compile-hevtun.sh
 
     - name: Save libhevtun
       if: steps.cache-libhevtun-restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@v4
       with:
         path: ${{ github.workspace }}/libs
         key: libhevtun-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('.git/modules/hev-socks5-tunnel/HEAD') }}-${{ hashFiles('compile-hevtun.sh') }}
@@ -137,19 +173,18 @@ jobs:
 
     - name: Restore cached libaether
       id: cache-libaether-restore
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@v4
       with:
         path: ${{ github.workspace }}/libs-aether
         key: libaether-${{ runner.os }}-${{ env.NDK_HOME }}-${{ steps.rust-toolchain.outputs.cachekey }}-${{ hashFiles('.git/modules/aether/HEAD') }}-${{ hashFiles('compile-aether.sh') }}
 
     - name: Build libaether
       if: steps.cache-libaether-restore.outputs.cache-hit != 'true'
-      run: |
-        bash compile-aether.sh
+      run: bash compile-aether.sh
 
     - name: Save libaether
       if: steps.cache-libaether-restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@v4
       with:
         path: ${{ github.workspace }}/libs-aether
         key: libaether-${{ runner.os }}-${{ env.NDK_HOME }}-${{ steps.rust-toolchain.outputs.cachekey }}-${{ hashFiles('.git/modules/aether/HEAD') }}-${{ hashFiles('compile-aether.sh') }}
@@ -162,38 +197,36 @@ jobs:
 
     - name: Restore cached Psiphon client
       id: cache-psiphon-restore
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@v4
       with:
         path: ${{ github.workspace }}/libs-psiphon
         key: psiphon-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('aether/psiphon-build.sh') }}-${{ hashFiles('compile-psiphon.sh') }}
 
     - name: Build the Psiphon client
       if: steps.cache-psiphon-restore.outputs.cache-hit != 'true'
-      run: |
-        bash compile-psiphon.sh
+      run: bash compile-psiphon.sh
 
     - name: Save the Psiphon client
       if: steps.cache-psiphon-restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@v4
       with:
         path: ${{ github.workspace }}/libs-psiphon
         key: psiphon-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('aether/psiphon-build.sh') }}-${{ hashFiles('compile-psiphon.sh') }}
 
     - name: Restore cached pluggable transport
       id: cache-pt-restore
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@v4
       with:
         path: ${{ github.workspace }}/libs-pt
         key: pt-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('aether/pt-build.sh') }}-${{ hashFiles('compile-pt.sh') }}
 
     - name: Build the pluggable transport
       if: steps.cache-pt-restore.outputs.cache-hit != 'true'
-      run: |
-        bash compile-pt.sh
+      run: bash compile-pt.sh
 
     - name: Save the pluggable transport
       if: steps.cache-pt-restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@v4
       with:
         path: ${{ github.workspace }}/libs-pt
         key: pt-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('aether/pt-build.sh') }}-${{ hashFiles('compile-pt.sh') }}
@@ -226,11 +259,10 @@ jobs:
         cp -r ${{ github.workspace }}/libs-pt/. ${{ github.workspace }}/V2rayNG/app/libs/
 
     - name: Fetch the Psiphon server list
-      run: |
-        bash fetch-psiphon-servers.sh
+      run: bash fetch-psiphon-servers.sh
 
     - name: Setup Java
-      uses: actions/setup-java@v6
+      uses: actions/setup-java@v4
       with:
         distribution: 'temurin'
         java-version: '21'
@@ -255,7 +287,7 @@ jobs:
           echo "key_pwd=123456" >> $GITHUB_OUTPUT
         fi
 
-    - name: Build APK
+    - name: Build APK (All Flavors and Splits)
       run: |
         cd ${{ github.workspace }}/V2rayNG
         echo "sdk.dir=${ANDROID_HOME}" > local.properties
@@ -291,71 +323,114 @@ jobs:
         done
         exit $status
 
-    - name: Upload arm64-v8a APK
-      uses: actions/upload-artifact@v7
-      if: ${{ success() }}
-      with:
-        name: arm64-v8a
-        path: ${{ github.workspace }}/V2rayNG/app/build/outputs/apk/*/release/*arm64-v8a*.apk
+    # استانداردسازی دقیق نام‌گذاری تمامی فایل‌ها منطبق با مخزن اصلی
+    - name: Collect and Standardize APK naming
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p standardized-apks
+        tag="${{ steps.determine_tag.outputs.clean_tag }}"
 
-    - name: Upload armeabi-v7a APK
-      uses: actions/upload-artifact@v7
-      if: ${{ success() }}
-      with:
-        name: armeabi-v7a
-        path: ${{ github.workspace }}/V2rayNG/app/build/outputs/apk/*/release/*armeabi-v7a*.apk
+        find "${{ github.workspace }}/V2rayNG/app/build/outputs/apk" -type f -name '*.apk' | while read -r apk; do
+          filename="$(basename "$apk")"
+          flavor=""
+          if [[ "$apk" == *"/fdroid/"* ]] || [[ "$filename" == *"fdroid"* ]]; then
+            flavor="fdroid_"
+          fi
 
-    - name: Upload x86 APK
-      uses: actions/upload-artifact@v7
-      if: ${{ success() }}
-      with:
-        name: x86-apk
-        path: ${{ github.workspace }}/V2rayNG/app/build/outputs/apk/*/release/*x86*.apk
+          abi=""
+          case "$filename" in
+            *arm64-v8a*) abi="arm64-v8a" ;;
+            *armeabi-v7a*) abi="armeabi-v7a" ;;
+            *x86_64*) abi="x86_64" ;;
+            *x86*) abi="x86" ;;
+            *universal*) abi="universal" ;;
+            *) continue ;;
+          esac
 
-    - name: Upload universal APK
-      uses: actions/upload-artifact@v7
-      if: ${{ success() }}
+          dest_name="PattNG_${flavor}${tag}_${abi}.apk"
+          echo "Renaming $filename -> $dest_name"
+          cp "$apk" "standardized-apks/${dest_name}"
+        done
+
+    - name: Upload APK artifacts
+      uses: actions/upload-artifact@v4
       with:
-        name: universal-apk
-        path: ${{ github.workspace }}/V2rayNG/app/build/outputs/apk/*/release/*universal*.apk
+        name: all-pattng-apks
+        path: standardized-apks/*.apk
 
   sign-and-release:
     needs: build
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
     if: success()
-
     steps:
       - name: Download APK artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v4
         with:
-          path: release
+          name: all-pattng-apks
+          path: release-files
 
-      - name: Sign APK files (Optional)
+      - name: Sign APK files (GPG)
+        shell: bash
         run: |
-          mkdir -p release-files
-          find release -type f -name '*.apk' | while read apk; do
-            cp "$apk" release-files/
-          done
-
+          set -euo pipefail
+          cd release-files
           if [ -n "${{ secrets.GPG_PRIVATE_KEY }}" ]; then
             printf '%s' "${{ secrets.GPG_PRIVATE_KEY }}" | gpg --batch --quiet --import
             KEY=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')
-            find release -type f -name '*.apk' | while read apk; do
-              gpg --batch --yes --local-user "$KEY" --detach-sign --output "release-files/$(basename "$apk").sig" "$apk"
+            for apk in *.apk; do
+              gpg --batch --yes --local-user "$KEY" --detach-sign --output "${apk}.sig" "$apk"
             done
-            gpg --armor --export "$KEY" > release-files/PattNG-public-key.asc
+            gpg --armor --export "$KEY" > PattNG-public-key.asc
+            echo "GPG Signing completed."
           else
             echo "GPG_PRIVATE_KEY secret not found, skipping signature step."
           fi
 
-      - name: Upload APKs to GitHub Release
-        uses: svenstaro/upload-release-action@v2
-        with:
-          file: release-files/*
-          tag: ${{ needs.build.outputs.release_tag }}
-          release_name: PattNG v${{ needs.build.outputs.release_tag }}
-          body: "Automated build of PattNG with locally compiled libv2ray core."
-          target_commit: ${{ github.sha }}
-          file_glob: true
-          prerelease: true
-          overwrite: true
+      - name: Publish to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="${{ needs.build.outputs.release_tag }}"
+          clean_tag="${{ needs.build.outputs.clean_tag }}"
+          title="PattNG v${clean_tag}"
+          is_prerelease="${{ needs.build.outputs.is_prerelease }}"
+
+          RELEASE_FLAGS="--latest"
+          if [ "$is_prerelease" = "true" ]; then
+            RELEASE_FLAGS="--prerelease"
+          fi
+
+          # تلاش برای دریافت متن Release Notes از مخزن اصلی PattNG
+          NOTES_FILE="/tmp/upstream_notes.md"
+          if gh release view "$tag" -R patterniha/PattNG --json body -q .body > "$NOTES_FILE" 2>/dev/null && [ -s "$NOTES_FILE" ]; then
+            echo "Found official release notes from upstream."
+          else
+            NOTES_FILE=""
+          fi
+
+          # ایجاد یا به‌روزرسانی Release در مخزن شما
+          if gh release view "$tag" -R "$GH_REPO" >/dev/null 2>&1; then
+            echo "Updating existing release $tag..."
+            gh release edit "$tag" -R "$GH_REPO" --title "$title" $RELEASE_FLAGS ${NOTES_FILE:+--notes-file "$NOTES_FILE"}
+            gh release upload "$tag" release-files/* -R "$GH_REPO" --clobber
+          else
+            echo "Creating new release for $tag with $RELEASE_FLAGS..."
+            if [ -n "$NOTES_FILE" ]; then
+              gh release create "$tag" release-files/* \
+                -R "$GH_REPO" \
+                --title "$title" \
+                --notes-file "$NOTES_FILE" \
+                $RELEASE_FLAGS
+            else
+              gh release create "$tag" release-files/* \
+                -R "$GH_REPO" \
+                --title "$title" \
+                --generate-notes \
+                $RELEASE_FLAGS
+            fi
+          fi
+          echo "Successfully published release: $tag"
