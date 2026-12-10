@@ -114,28 +114,25 @@ jobs:
           popd
         fi
 
-    - name: Setup Android SDK
-      uses: android-actions/setup-android@v4
-      with:
-        log-accepted-android-sdk-licenses: false
-        cmdline-tools-version: '14742923'
-        packages: 'platforms;android-37.1 build-tools;37.0.0 platform-tools'
-
-# Auto-detect latest NDK version from upstream or sdkmanager
-    - name: Resolve and Install Android NDK
+    - name: Detect Pre-installed NDK & Setup Environment
       run: |
         set -euo pipefail
-        NDK_VER="$(grep -hoP "NDK_VERSION:\s*['\"]?\K[0-9.]+" .github/workflows/*.yml 2>/dev/null | head -n 1 || true)"
-        if [ -z "$NDK_VER" ]; then
-          NDK_VER="$("$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list | grep -oP 'ndk;\K[0-9.]+' | sort -V | tail -n 1)"
+        # Auto-detect the newest NDK version pre-installed on the GitHub Runner image
+        if [ -d "$ANDROID_SDK_ROOT/ndk" ] && [ "$(ls -A "$ANDROID_SDK_ROOT/ndk")" ]; then
+          NDK_VER="$(ls -1 "$ANDROID_SDK_ROOT/ndk" | sort -V | tail -n 1)"
+          NDK_PATH="$ANDROID_SDK_ROOT/ndk/$NDK_VER"
+        else
+          echo "No pre-installed NDK found. Installing latest stable via sdkmanager..."
+          NDK_VER="$("$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --list | grep -oP 'ndk;\K[0-9.]+' | sort -V | tail -n 1)"
+          echo "y" | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --channel=0 --install "ndk;$NDK_VER"
+          NDK_PATH="$ANDROID_SDK_ROOT/ndk/$NDK_VER"
         fi
-        echo "Detected NDK Version: $NDK_VER"
-        echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --channel=0 --install "ndk;$NDK_VER"
+
+        echo "Using Android NDK: $NDK_VER at $NDK_PATH"
         echo "NDK_VERSION=$NDK_VER" >> "$GITHUB_ENV"
-        echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VER" >> "$GITHUB_ENV"
-        echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VER" >> "$GITHUB_ENV"
-        sed -i "10i\\ndkVersion = \"$NDK_VER\"" ${{ github.workspace }}/V2rayNG/app/build.gradle.kts || true
-        
+        echo "NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+        echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+
     - name: Restore cached libhevtun
       id: cache-libhevtun-restore
       uses: actions/cache/restore@v4
@@ -154,7 +151,6 @@ jobs:
         path: ${{ github.workspace }}/libs
         key: libhevtun-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('.git/modules/hev-socks5-tunnel/HEAD') }}-${{ hashFiles('compile-hevtun.sh') }}
 
-    # Automatically installs the latest stable Rust release
     - name: Install latest stable Rust
       id: rust-toolchain
       uses: dtolnay/rust-toolchain@master
@@ -180,7 +176,6 @@ jobs:
         path: ${{ github.workspace }}/libs-aether
         key: libaether-${{ runner.os }}-${{ env.NDK_HOME }}-${{ steps.rust-toolchain.outputs.cachekey }}-${{ hashFiles('.git/modules/aether/HEAD') }}-${{ hashFiles('compile-aether.sh') }}
 
-    # Automatically installs the latest official stable Go release
     - name: Install latest stable Go
       uses: actions/setup-go@v5
       with:
@@ -281,7 +276,8 @@ jobs:
     - name: Build APK
       run: |
         cd ${{ github.workspace }}/V2rayNG
-        echo "sdk.dir=${ANDROID_HOME}" > local.properties
+        echo "sdk.dir=${ANDROID_SDK_ROOT}" > local.properties
+        echo "ndk.dir=${NDK_HOME}" >> local.properties
 
         mkdir -p gradle/wrapper
         curl -fsSL "https://raw.githubusercontent.com/2dust/v2rayNG/master/V2rayNG/gradle/wrapper/gradle-wrapper.jar" -o gradle/wrapper/gradle-wrapper.jar
@@ -315,7 +311,6 @@ jobs:
         done
         exit $status
 
-    # Filter out x86, x86_64, and arm7 (armeabi-v7a). Only keep arm64-v8a and universal.
     - name: Collect and Standardize APK naming
       shell: bash
       run: |
@@ -326,7 +321,6 @@ jobs:
         find "${{ github.workspace }}/V2rayNG/app/build/outputs/apk" -type f -name '*.apk' | while read -r apk; do
           filename="$(basename "$apk")"
 
-          # Skip excluded architectures: arm7 (armeabi-v7a), x86, and x86_64
           if [[ "$filename" == *"armeabi-v7a"* ]] || [[ "$filename" == *"x86"* ]]; then
             echo "Skipping excluded architecture: $filename"
             continue
