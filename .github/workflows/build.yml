@@ -1,144 +1,178 @@
-name: Build APK
+name: Build PattNG from source
+
+# Builds the newest official PattNG release from source and publishes it in this repository.
+#
+#  * PattNG itself is fetched from patterniha/PattNG on every run (newest release tag by default).
+#  * hev-socks5-tunnel, Aether (+ Psiphon, lyrebird) and AndroidLibXrayLite (-> libv2ray.aar, with
+#    the Xray core) are cloned from their own repositories and compiled here; nothing is downloaded
+#    prebuilt except the base tools (Android SDK/NDK, Go, Rust, JDK).
+#  * Toolchain versions (NDK, Rust, Go, SDK packages) are read from upstream's own workflow, with
+#    fallbacks, so the build follows the original one.
+#  * The APKs end up as workflow artifacts AND as a release of this repository with the same tag.
+#
+# Secrets (Settings -> Secrets and variables -> Actions), all optional:
+#   APP_KEYSTORE_BASE64, APP_KEYSTORE_PASSWORD, APP_KEYSTORE_ALIAS, APP_KEY_PASSWORD
+#       your own signing key. Without it every build is signed with a throw-away key, and an APK
+#       can not be installed over the previous one.
+#   GPG_PRIVATE_KEY
+#       adds detached .sig files and the public key to the release, like upstream does.
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release Tag (leave empty to auto-detect latest upstream tag)'
+        description: 'Upstream tag to build (empty = newest upstream release, prereleases included)'
         required: false
         type: string
-      prerelease:
-        description: 'Force publish as prerelease'
+      latest_deps:
+        description: 'Use the newest commits of AndroidLibXrayLite, Aether and hev-socks5-tunnel instead of the ones the tag pins'
+        required: false
+        type: boolean
+        default: false
+      force_prerelease:
+        description: 'Publish as prerelease even if upstream marks the release as stable'
+        required: false
         type: boolean
         default: false
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-pattng
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: patterniha/PattNG
 
 jobs:
-  build:
+  resolve:
+    name: Find the upstream release
     runs-on: ubuntu-latest
     outputs:
-      release_tag: ${{ steps.determine_tag.outputs.tag }}
-      clean_tag: ${{ steps.determine_tag.outputs.clean_tag }}
-      is_prerelease: ${{ steps.determine_tag.outputs.is_prerelease }}
-    env:
-      APP_ALLOW_MISSING_DEPS: "true"
-
+      tag: ${{ steps.r.outputs.tag }}
+      version: ${{ steps.r.outputs.version }}
+      prerelease: ${{ steps.r.outputs.prerelease }}
     steps:
-    - name: Checkout local repository
-      uses: actions/checkout@v4
-      with:
-        submodules: 'recursive'
-        fetch-depth: '0'
-
-    - name: Sync latest changes from upstream PattNG
-      id: sync_upstream
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        git config --global user.email "action@github.com"
-        git config --global user.name "GitHub Action"
-        git remote add upstream https://github.com/patterniha/PattNG.git || true
-        git fetch upstream --tags --force
-
-        TARGET_TAG="${{ inputs.release_tag }}"
-        if [ -z "$TARGET_TAG" ]; then
-          TARGET_TAG="$(gh release view -R patterniha/PattNG --json tagName -q .tagName 2>/dev/null || true)"
-          if [ -z "$TARGET_TAG" ]; then
-            TARGET_TAG="$(git tag -l "*P*" --sort=-v:refname | head -n 1)"
+      - name: Resolve tag and prerelease flag
+        id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          FORCE_PRE: ${{ inputs.force_prerelease }}
+        run: |
+          set -euo pipefail
+          TAG="$INPUT_TAG"
+          if [ -n "$TAG" ]; then
+            PRE="$(gh release view "$TAG" -R "$UPSTREAM" --json isPrerelease -q .isPrerelease 2>/dev/null || echo false)"
+          else
+            # newest release by date; prereleases are included, drafts are not visible anyway
+            LINE="$(gh release list -R "$UPSTREAM" --exclude-drafts --limit 1 \
+              --json tagName,isPrerelease -q '.[] | "\(.tagName) \(.isPrerelease)"')"
+            TAG="${LINE% *}"
+            PRE="${LINE##* }"
           fi
-        fi
+          if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::could not determine an upstream release tag (got '$TAG')"
+            exit 1
+          fi
+          if [ "$FORCE_PRE" = "true" ]; then PRE=true; fi
+          {
+            echo "tag=$TAG"
+            echo "version=${TAG#v}"
+            echo "prerelease=$PRE"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream release: $TAG (prerelease=$PRE)"
 
-        if [ -n "$TARGET_TAG" ]; then
-          echo "Target tag resolved: $TARGET_TAG"
-          git checkout -B build-target "$TARGET_TAG" || git checkout "$TARGET_TAG"
-        else
-          UPSTREAM_BRANCH=$(git remote show upstream | sed -n '/HEAD branch/s/.*: //p')
-          git merge upstream/$UPSTREAM_BRANCH -m "Auto sync upstream" --allow-unrelated-histories || git reset --hard upstream/$UPSTREAM_BRANCH
-        fi
-        echo "resolved_tag=$TARGET_TAG" >> "$GITHUB_OUTPUT"
+  build:
+    name: Build APKs
+    needs: resolve
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+    - name: Checkout PattNG at the release tag, with the dependencies it pins
+      uses: actions/checkout@v7
+      with:
+        repository: ${{ env.UPSTREAM }}
+        ref: ${{ env.TAG }}
+        submodules: recursive
+        fetch-depth: '0'
+        persist-credentials: false
 
-    - name: Determine Release Tag and Status
-      id: determine_tag
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        TAG="${{ steps.sync_upstream.outputs.resolved_tag }}"
-        if [ -z "$TAG" ]; then
-          TAG="$(date +'%Y.%m.%d-%H%M')"
-        fi
-
-        CLEAN_TAG="${TAG#v}"
-
-        is_prerelease="false"
-        if gh release view "$TAG" -R patterniha/PattNG >/dev/null 2>&1; then
-          is_prerelease="$(gh release view "$TAG" -R patterniha/PattNG --json isPrerelease -q .isPrerelease)"
-        fi
-
-        if [ "${{ inputs.prerelease }}" = "true" ]; then
-          is_prerelease="true"
-        fi
-
-        echo "Selected release tag: $TAG"
-        echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-        echo "clean_tag=$CLEAN_TAG" >> "$GITHUB_OUTPUT"
-        echo "is_prerelease=$is_prerelease" >> "$GITHUB_OUTPUT"
-        echo "FINAL_TAG=$CLEAN_TAG" >> "$GITHUB_ENV"
-
-    - name: Initialize nested submodules
-      run: |
-        git config --global url."https://github.com/".insteadOf git@github.com:
-        git config --global url."https://".insteadOf git://
-
-        git submodule sync --recursive || true
-        git submodule update --init --recursive --force || true
-
-        if [ ! -f "hev-socks5-tunnel/build.mk" ]; then
-          rm -rf hev-socks5-tunnel
-          git clone --depth 1 --recursive https://github.com/heiher/hev-socks5-tunnel.git hev-socks5-tunnel
-        fi
-
-        if [ ! -d "aether/aether" ] || [ -z "$(ls -A aether/aether 2>/dev/null)" ]; then
-          rm -rf aether
-          git clone --recursive -b main https://github.com/patterniha/Aether.git aether || git clone --recursive https://github.com/patterniha/Aether.git aether
-        fi
-
-        if [ ! -d "AndroidLibXrayLite/.git" ]; then
-          rm -rf AndroidLibXrayLite
-          git clone https://github.com/patterniha/AndroidLibXrayLite.git AndroidLibXrayLite
-        else
-          pushd AndroidLibXrayLite
-          git fetch origin main || true
-          git checkout origin/main || true
-          popd
-        fi
-
-    - name: Detect Pre-installed NDK & Setup Environment
+    - name: Move the dependencies to their newest commits
+      if: ${{ inputs.latest_deps }}
       run: |
         set -euo pipefail
-        # Auto-detect the newest NDK version pre-installed on the GitHub Runner image
-        if [ -d "$ANDROID_SDK_ROOT/ndk" ] && [ "$(ls -A "$ANDROID_SDK_ROOT/ndk")" ]; then
-          NDK_VER="$(ls -1 "$ANDROID_SDK_ROOT/ndk" | sort -V | tail -n 1)"
-          NDK_PATH="$ANDROID_SDK_ROOT/ndk/$NDK_VER"
-        else
-          echo "No pre-installed NDK found. Installing latest stable via sdkmanager..."
-          NDK_VER="$("$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --list | grep -oP 'ndk;\K[0-9.]+' | sort -V | tail -n 1)"
-          echo "y" | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --channel=0 --install "ndk;$NDK_VER"
-          NDK_PATH="$ANDROID_SDK_ROOT/ndk/$NDK_VER"
+        git submodule update --init --remote -- AndroidLibXrayLite aether hev-socks5-tunnel
+        # nested submodules (hev's third-part/*, Aether's own) follow whatever commit is now checked out
+        for m in AndroidLibXrayLite aether hev-socks5-tunnel; do
+          git -C "$m" submodule update --init --recursive
+        done
+
+    - name: Record the commits being built
+      id: shas
+      run: |
+        {
+          echo "src=$(git rev-parse HEAD)"
+          echo "hev=$(git -C hev-socks5-tunnel rev-parse HEAD)"
+          echo "aether=$(git -C aether rev-parse HEAD)"
+          echo "xraylib=$(git -C AndroidLibXrayLite rev-parse HEAD)"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Read the toolchain versions from the upstream workflow
+      run: |
+        set -euo pipefail
+        WF=.github/workflows/build.yml
+        pick() { sed -n -E "s/^[[:space:]]*$1:[[:space:]]*[\"']?([^\"'#]*[^\"'#[:space:]]).*/\1/p" "$WF" | head -n 1; }
+
+        NDK_VERSION="$(pick NDK_VERSION)";                   : "${NDK_VERSION:=30.0.16248370}"
+        RUST_TOOLCHAIN="$(pick RUST_TOOLCHAIN)";             : "${RUST_TOOLCHAIN:=stable}"
+        GO_VERSION="$(pick GO_VERSION)";                     : "${GO_VERSION:=1.26}"
+        SDK_PACKAGES="$(pick packages)";                     : "${SDK_PACKAGES:=platforms;android-37.1 build-tools;37.0.0 platform-tools}"
+        CMDLINE_TOOLS_VERSION="$(pick cmdline-tools-version)"; : "${CMDLINE_TOOLS_VERSION:=14742923}"
+
+        # AndroidLibXrayLite builds its aar with its own NDK; follow its workflow
+        LIB_NDK_VERSION="$(grep -oE 'ndk;[0-9.]+' AndroidLibXrayLite/.github/workflows/main.yml 2>/dev/null | head -n 1 | cut -d';' -f2 || true)"
+        : "${LIB_NDK_VERSION:=$NDK_VERSION}"
+
+        {
+          echo "NDK_VERSION=$NDK_VERSION"
+          echo "LIB_NDK_VERSION=$LIB_NDK_VERSION"
+          echo "RUST_TOOLCHAIN=$RUST_TOOLCHAIN"
+          echo "GO_VERSION=$GO_VERSION"
+          echo "SDK_PACKAGES=$SDK_PACKAGES"
+          echo "CMDLINE_TOOLS_VERSION=$CMDLINE_TOOLS_VERSION"
+        } >> "$GITHUB_ENV"
+        echo "NDK $NDK_VERSION | lib NDK $LIB_NDK_VERSION | Rust $RUST_TOOLCHAIN | Go $GO_VERSION"
+        echo "SDK: $SDK_PACKAGES | cmdline-tools $CMDLINE_TOOLS_VERSION"
+
+    - name: Setup Android SDK
+      uses: android-actions/setup-android@v4
+      with:
+        log-accepted-android-sdk-licenses: false
+        cmdline-tools-version: ${{ env.CMDLINE_TOOLS_VERSION }}
+        packages: ${{ env.SDK_PACKAGES }}
+
+    - name: Install NDK
+      run: |
+        set -euo pipefail
+        SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+        echo "y" | "$SDKM" --channel=0 --install "ndk;$NDK_VERSION"
+        if [ "$LIB_NDK_VERSION" != "$NDK_VERSION" ]; then
+          echo "y" | "$SDKM" --channel=0 --install "ndk;$LIB_NDK_VERSION"
         fi
+        echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+        echo "LIB_NDK_HOME=$ANDROID_HOME/ndk/$LIB_NDK_VERSION" >> "$GITHUB_ENV"
 
-        echo "Using Android NDK: $NDK_VER at $NDK_PATH"
-        echo "NDK_VERSION=$NDK_VER" >> "$GITHUB_ENV"
-        echo "NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
-        echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
-
+    # ---------------------------------------------------------------- hev-socks5-tunnel
     - name: Restore cached libhevtun
       id: cache-libhevtun-restore
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ${{ github.workspace }}/libs
-        key: libhevtun-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('.git/modules/hev-socks5-tunnel/HEAD') }}-${{ hashFiles('compile-hevtun.sh') }}
+        key: libhevtun-v1-${{ runner.os }}-${{ env.NDK_VERSION }}-${{ steps.shas.outputs.hev }}-${{ hashFiles('compile-hevtun.sh') }}
 
     - name: Build libhevtun
       if: steps.cache-libhevtun-restore.outputs.cache-hit != 'true'
@@ -146,24 +180,25 @@ jobs:
 
     - name: Save libhevtun
       if: steps.cache-libhevtun-restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ${{ github.workspace }}/libs
-        key: libhevtun-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('.git/modules/hev-socks5-tunnel/HEAD') }}-${{ hashFiles('compile-hevtun.sh') }}
+        key: libhevtun-v1-${{ runner.os }}-${{ env.NDK_VERSION }}-${{ steps.shas.outputs.hev }}-${{ hashFiles('compile-hevtun.sh') }}
 
-    - name: Install latest stable Rust
+    # ---------------------------------------------------------------- Aether core (Rust)
+    - name: Install Rust
       id: rust-toolchain
       uses: dtolnay/rust-toolchain@master
       with:
-        toolchain: stable
+        toolchain: ${{ env.RUST_TOOLCHAIN }}
         targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
     - name: Restore cached libaether
       id: cache-libaether-restore
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ${{ github.workspace }}/libs-aether
-        key: libaether-${{ runner.os }}-${{ env.NDK_HOME }}-${{ steps.rust-toolchain.outputs.cachekey }}-${{ hashFiles('.git/modules/aether/HEAD') }}-${{ hashFiles('compile-aether.sh') }}
+        key: libaether-v1-${{ runner.os }}-${{ env.NDK_VERSION }}-${{ steps.rust-toolchain.outputs.cachekey }}-${{ steps.shas.outputs.aether }}-${{ hashFiles('compile-aether.sh') }}
 
     - name: Build libaether
       if: steps.cache-libaether-restore.outputs.cache-hit != 'true'
@@ -171,23 +206,24 @@ jobs:
 
     - name: Save libaether
       if: steps.cache-libaether-restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ${{ github.workspace }}/libs-aether
-        key: libaether-${{ runner.os }}-${{ env.NDK_HOME }}-${{ steps.rust-toolchain.outputs.cachekey }}-${{ hashFiles('.git/modules/aether/HEAD') }}-${{ hashFiles('compile-aether.sh') }}
+        key: libaether-v1-${{ runner.os }}-${{ env.NDK_VERSION }}-${{ steps.rust-toolchain.outputs.cachekey }}-${{ steps.shas.outputs.aether }}-${{ hashFiles('compile-aether.sh') }}
 
-    - name: Install latest stable Go
+    # ---------------------------------------------------------------- Psiphon client + lyrebird (Go)
+    - name: Install Go for Psiphon and lyrebird
       uses: actions/setup-go@v5
       with:
-        go-version: 'stable'
+        go-version: ${{ env.GO_VERSION }}
         cache: false
 
     - name: Restore cached Psiphon client
       id: cache-psiphon-restore
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ${{ github.workspace }}/libs-psiphon
-        key: psiphon-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('aether/psiphon-build.sh') }}-${{ hashFiles('compile-psiphon.sh') }}
+        key: psiphon-v1-${{ runner.os }}-${{ env.GO_VERSION }}-${{ steps.shas.outputs.aether }}-${{ hashFiles('aether/psiphon-build.sh') }}-${{ hashFiles('compile-psiphon.sh') }}
 
     - name: Build the Psiphon client
       if: steps.cache-psiphon-restore.outputs.cache-hit != 'true'
@@ -195,17 +231,17 @@ jobs:
 
     - name: Save the Psiphon client
       if: steps.cache-psiphon-restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ${{ github.workspace }}/libs-psiphon
-        key: psiphon-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('aether/psiphon-build.sh') }}-${{ hashFiles('compile-psiphon.sh') }}
+        key: psiphon-v1-${{ runner.os }}-${{ env.GO_VERSION }}-${{ steps.shas.outputs.aether }}-${{ hashFiles('aether/psiphon-build.sh') }}-${{ hashFiles('compile-psiphon.sh') }}
 
     - name: Restore cached pluggable transport
       id: cache-pt-restore
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ${{ github.workspace }}/libs-pt
-        key: pt-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('aether/pt-build.sh') }}-${{ hashFiles('compile-pt.sh') }}
+        key: pt-v1-${{ runner.os }}-${{ env.GO_VERSION }}-${{ steps.shas.outputs.aether }}-${{ hashFiles('aether/pt-build.sh') }}-${{ hashFiles('compile-pt.sh') }}
 
     - name: Build the pluggable transport
       if: steps.cache-pt-restore.outputs.cache-hit != 'true'
@@ -213,17 +249,42 @@ jobs:
 
     - name: Save the pluggable transport
       if: steps.cache-pt-restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ${{ github.workspace }}/libs-pt
-        key: pt-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('aether/pt-build.sh') }}-${{ hashFiles('compile-pt.sh') }}
+        key: pt-v1-${{ runner.os }}-${{ env.GO_VERSION }}-${{ steps.shas.outputs.aether }}-${{ hashFiles('aether/pt-build.sh') }}-${{ hashFiles('compile-pt.sh') }}
+
+    - name: Stage the native libraries
+      run: |
+        set -euo pipefail
+        mkdir -p V2rayNG/app/libs
+        cp -r libs/.         V2rayNG/app/libs/
+        cp -r libs-aether/.  V2rayNG/app/libs/
+        cp -r libs-psiphon/. V2rayNG/app/libs/
+        cp -r libs-pt/.      V2rayNG/app/libs/
+
+    - name: Fetch the Psiphon server list
+      run: bash fetch-psiphon-servers.sh
+
+    # ---------------------------------------------------------------- libv2ray.aar (Xray core)
+    - name: Install Go for libv2ray (version from its go.mod)
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: AndroidLibXrayLite/go.mod
+        cache: false
 
     - name: Compile libv2ray.aar from source
+      env:
+        ANDROID_NDK_HOME: ${{ env.LIB_NDK_HOME }}
       run: |
-        echo "Installing gomobile..."
+        set -euo pipefail
+        BIND="gomobile bind -v -androidapi 29 -trimpath -ldflags='-s -w -buildid= -checklinkname=0' ./"
+        if ! grep -qF "$BIND" AndroidLibXrayLite/.github/workflows/main.yml; then
+          echo "::warning::AndroidLibXrayLite's own workflow no longer uses this exact gomobile command; compare it with the one in this step."
+        fi
+
         go install golang.org/x/mobile/cmd/gomobile@latest
-        export PATH=$PATH:$(go env GOPATH)/bin
-        export ANDROID_NDK_HOME=$NDK_HOME
+        export PATH="$PATH:$(go env GOPATH)/bin"
 
         pushd AndroidLibXrayLite
         mkdir -p assets data
@@ -232,74 +293,71 @@ jobs:
         gomobile init
         go mod tidy
         gomobile bind -v -androidapi 29 -trimpath -ldflags='-s -w -buildid= -checklinkname=0' ./
-
-        mkdir -p ${{ github.workspace }}/V2rayNG/app/libs/
-        cp -v libv2ray.aar ${{ github.workspace }}/V2rayNG/app/libs/
         popd
 
-    - name: Stage the native libraries
-      run: |
-        cp -r ${{ github.workspace }}/libs ${{ github.workspace }}/V2rayNG/app
-        cp -r ${{ github.workspace }}/libs-aether/. ${{ github.workspace }}/V2rayNG/app/libs/
-        cp -r ${{ github.workspace }}/libs-psiphon/. ${{ github.workspace }}/V2rayNG/app/libs/
-        cp -r ${{ github.workspace }}/libs-pt/. ${{ github.workspace }}/V2rayNG/app/libs/
+        mkdir -p V2rayNG/app/libs
+        cp -v AndroidLibXrayLite/libv2ray.aar V2rayNG/app/libs/
+        echo "LIBV2RAY_GO=$(go env GOVERSION)" >> "$GITHUB_ENV"
 
-    - name: Fetch the Psiphon server list
-      run: bash fetch-psiphon-servers.sh
-
+    # ---------------------------------------------------------------- the app
     - name: Setup Java
-      uses: actions/setup-java@v4
+      uses: actions/setup-java@v6
       with:
         distribution: 'temurin'
         java-version: '21'
 
-    - name: Setup Keystore
-      id: android_keystore
+    - name: Prepare the signing key
+      env:
+        KS_B64: ${{ secrets.APP_KEYSTORE_BASE64 }}
+        KS_PASS: ${{ secrets.APP_KEYSTORE_PASSWORD }}
+        KS_ALIAS: ${{ secrets.APP_KEYSTORE_ALIAS }}
+        KEY_PASS: ${{ secrets.APP_KEY_PASSWORD }}
       run: |
-        KEYSTORE_PATH="/tmp/android_keystore.jks"
-        if [ -n "${{ secrets.APP_KEYSTORE_BASE64 }}" ]; then
-          echo "Decoding provided keystore secret..."
-          echo "${{ secrets.APP_KEYSTORE_BASE64 }}" | base64 -d > "$KEYSTORE_PATH"
-          echo "filePath=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
-          echo "store_pwd=${{ secrets.APP_KEYSTORE_PASSWORD }}" >> "$GITHUB_OUTPUT"
-          echo "alias=${{ secrets.APP_KEYSTORE_ALIAS }}" >> "$GITHUB_OUTPUT"
-          echo "key_pwd=${{ secrets.APP_KEY_PASSWORD }}" >> "$GITHUB_OUTPUT"
+        set -euo pipefail
+        FILE="$RUNNER_TEMP/release.jks"
+        if [ -n "$KS_B64" ]; then
+          printf '%s' "$KS_B64" | base64 -d > "$FILE"
         else
-          echo "Generating temporary keystore..."
-          keytool -genkeypair -v -keystore "$KEYSTORE_PATH" -alias pattng -keyalg RSA -keysize 2048 -validity 10000 -storepass 123456 -keypass 123456 -dname "CN=PattNG, OU=App, O=Org, L=City, S=State, C=US"
-          echo "filePath=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
-          echo "store_pwd=123456" >> "$GITHUB_OUTPUT"
-          echo "alias=pattng" >> "$GITHUB_OUTPUT"
-          echo "key_pwd=123456" >> "$GITHUB_OUTPUT"
+          echo "::warning::APP_KEYSTORE_BASE64 is not set: signing with a throw-away key, so this APK can not be installed over a build signed with another key."
+          KS_PASS="$(openssl rand -hex 16)"
+          KEY_PASS="$KS_PASS"
+          KS_ALIAS="pattng"
+          echo "::add-mask::$KS_PASS"
+          keytool -genkeypair -keystore "$FILE" -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 \
+            -validity 10000 -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+            -dname "CN=PattNG unofficial build, O=local"
         fi
+        {
+          echo "SIGN_FILE=$FILE"
+          echo "SIGN_STORE_PASS=$KS_PASS"
+          echo "SIGN_KEY_ALIAS=$KS_ALIAS"
+          echo "SIGN_KEY_PASS=$KEY_PASS"
+        } >> "$GITHUB_ENV"
 
-    - name: Build APK
+    - name: Build APKs
+      working-directory: V2rayNG
       run: |
-        cd ${{ github.workspace }}/V2rayNG
-        echo "sdk.dir=${ANDROID_SDK_ROOT}" > local.properties
-        echo "ndk.dir=${NDK_HOME}" >> local.properties
-
-        mkdir -p gradle/wrapper
-        curl -fsSL "https://raw.githubusercontent.com/2dust/v2rayNG/master/V2rayNG/gradle/wrapper/gradle-wrapper.jar" -o gradle/wrapper/gradle-wrapper.jar
-
+        set -euo pipefail
+        echo "sdk.dir=${ANDROID_HOME}" > local.properties
         chmod 755 gradlew
+        # the JVM unit tests run first, like upstream: a failure stops the build before anything is signed
         ./gradlew :app:testPlaystoreDebugUnitTest -PNDK_VERSION="$NDK_VERSION"
         ./gradlew licenseFdroidReleaseReport -PNDK_VERSION="$NDK_VERSION"
-        ./gradlew assembleRelease -PNDK_VERSION="$NDK_VERSION" \
-          -PpattngVersion="${{ env.FINAL_TAG }}" \
-          -Pandroid.injected.signing.store.file=${{ steps.android_keystore.outputs.filePath }} \
-          -Pandroid.injected.signing.store.password=${{ steps.android_keystore.outputs.store_pwd }} \
-          -Pandroid.injected.signing.key.alias=${{ steps.android_keystore.outputs.alias }} \
-          -Pandroid.injected.signing.key.password=${{ steps.android_keystore.outputs.key_pwd }}
+        ./gradlew assembleRelease -PNDK_VERSION="$NDK_VERSION" -PpattngVersion="$VERSION" \
+          -Pandroid.injected.signing.store.file="$SIGN_FILE" \
+          -Pandroid.injected.signing.store.password="$SIGN_STORE_PASS" \
+          -Pandroid.injected.signing.key.alias="$SIGN_KEY_ALIAS" \
+          -Pandroid.injected.signing.key.password="$SIGN_KEY_PASS"
 
-    - name: Check native libraries in APKs
+    - name: Check the native libraries in the APKs
       run: |
+        # every ABI the Aether core is built for has to carry the core, its Psiphon client and its pluggable transport
         status=0
-        for apk in ${{ github.workspace }}/V2rayNG/app/build/outputs/apk/*/release/*.apk; do
+        for apk in V2rayNG/app/build/outputs/apk/*/release/*.apk; do
           entries=$(unzip -Z1 "$apk" | grep '^lib/' || true)
           echo "$(basename "$apk"):"
           echo "$entries" | sed 's/^/  /'
-          for abi in arm64-v8a; do
+          for abi in arm64-v8a armeabi-v7a x86_64; do
             echo "$entries" | grep -q "^lib/$abi/" || continue
             for lib in libaether.so libpsiphon-tunnel-core.so liblyrebird.so; do
               if ! echo "$entries" | grep -qx "lib/$abi/$lib"; then
@@ -311,104 +369,120 @@ jobs:
         done
         exit $status
 
-    - name: Collect and Standardize APK naming
-      shell: bash
+    - name: Collect the APKs
       run: |
         set -euo pipefail
-        mkdir -p standardized-apks
-        tag="${{ steps.determine_tag.outputs.clean_tag }}"
+        mkdir -p dist
+        find V2rayNG/app/build/outputs/apk -type f -path '*/release/*' -name '*.apk' -exec cp -v {} dist/ \;
+        ls -la dist
 
-        find "${{ github.workspace }}/V2rayNG/app/build/outputs/apk" -type f -name '*.apk' | while read -r apk; do
-          filename="$(basename "$apk")"
+    - name: Write the release notes
+      run: |
+        {
+          echo "Unofficial build of [PattNG $TAG](https://github.com/$UPSTREAM/releases/tag/$TAG), compiled from source by this repository's workflow."
+          echo
+          echo "- PattNG: \`${{ steps.shas.outputs.src }}\`"
+          echo "- AndroidLibXrayLite (Xray core): \`${{ steps.shas.outputs.xraylib }}\`"
+          echo "- Aether: \`${{ steps.shas.outputs.aether }}\`"
+          echo "- hev-socks5-tunnel: \`${{ steps.shas.outputs.hev }}\`"
+          echo "- Android NDK $NDK_VERSION, $(rustc --version), Go $GO_VERSION (Psiphon, lyrebird), $LIBV2RAY_GO (libv2ray)"
+          echo
+          echo "These APKs are signed with this repository's key, not upstream's: they do not update over the official APKs, uninstall those first."
+        } > notes.md
+        cat notes.md
 
-          if [[ "$filename" == *"armeabi-v7a"* ]] || [[ "$filename" == *"x86"* ]]; then
-            echo "Skipping excluded architecture: $filename"
-            continue
-          fi
-
-          flavor=""
-          if [[ "$apk" == *"/fdroid/"* ]] || [[ "$filename" == *"fdroid"* ]]; then
-            flavor="fdroid_"
-          fi
-
-          abi=""
-          case "$filename" in
-            *arm64-v8a*)   abi="arm64-v8a" ;;
-            *universal*)   abi="universal" ;;
-            *) continue ;;
-          esac
-
-          dest_name="PattNG_${flavor}${tag}_${abi}.apk"
-          echo "Collected: $filename -> $dest_name"
-          cp "$apk" "standardized-apks/${dest_name}"
-        done
-
-    - name: Upload APK artifacts
-      uses: actions/upload-artifact@v4
+    - name: Upload arm64-v8a APKs
+      uses: actions/upload-artifact@v7
       with:
-        name: all-pattng-apks
-        path: standardized-apks/*.apk
+        name: apk-arm64-v8a
+        path: dist/*arm64-v8a*.apk
+        if-no-files-found: error
 
-  sign-and-release:
-    needs: build
+    - name: Upload armeabi-v7a APKs
+      uses: actions/upload-artifact@v7
+      with:
+        name: apk-armeabi-v7a
+        path: dist/*armeabi-v7a*.apk
+        if-no-files-found: error
+
+    - name: Upload x86 and x86_64 APKs
+      uses: actions/upload-artifact@v7
+      with:
+        name: apk-x86-x86_64
+        path: |
+          dist/*_x86.apk
+          dist/*_x86_64.apk
+        if-no-files-found: error
+
+    - name: Upload universal APKs
+      uses: actions/upload-artifact@v7
+      with:
+        name: apk-universal
+        path: dist/*universal*.apk
+        if-no-files-found: error
+
+    - name: Upload the release notes
+      uses: actions/upload-artifact@v7
+      with:
+        name: release-notes
+        path: notes.md
+        if-no-files-found: error
+
+  release:
+    name: Publish the release
+    needs: [resolve, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Download APK artifacts
-        uses: actions/download-artifact@v4
+      - name: Download the APKs
+        uses: actions/download-artifact@v8
         with:
-          name: all-pattng-apks
+          pattern: apk-*
+          merge-multiple: true
           path: release-files
 
-      - name: Sign APK files
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd release-files
-          if [ -n "${{ secrets.GPG_PRIVATE_KEY }}" ]; then
-            printf '%s' "${{ secrets.GPG_PRIVATE_KEY }}" | gpg --batch --quiet --import
-            KEY=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')
-            for apk in *.apk; do
-              gpg --batch --yes --local-user "$KEY" --detach-sign --output "${apk}.sig" "$apk"
-            done
-            gpg --armor --export "$KEY" > PattNG-public-key.asc
-          else
-            echo "GPG_PRIVATE_KEY secret not found, skipping signature step."
-          fi
+      - name: Download the release notes
+        uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+          path: notes
 
-      - name: Publish to GitHub Release
-        shell: bash
+      - name: Sign the APKs with GPG (only when GPG_PRIVATE_KEY is set)
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          tag="${{ needs.build.outputs.release_tag }}"
-          clean_tag="${{ needs.build.outputs.clean_tag }}"
-          title="PattNG v${clean_tag}"
-          is_prerelease="${{ needs.build.outputs.is_prerelease }}"
-
-          RELEASE_FLAGS="--latest"
-          if [ "$is_prerelease" = "true" ]; then
-            RELEASE_FLAGS="--prerelease"
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "GPG_PRIVATE_KEY is not set, skipping detached signatures."
+            exit 0
           fi
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+          KEY="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+          cd release-files
+          for apk in *.apk; do
+            gpg --batch --yes --local-user "$KEY" --detach-sign --output "$apk.sig" "$apk"
+          done
+          gpg --armor --export "$KEY" > PattNG-public-key.asc
 
-          NOTES_FILE="/tmp/upstream_notes.md"
-          if gh release view "$tag" -R patterniha/PattNG --json body -q .body > "$NOTES_FILE" 2>/dev/null && [ -s "$NOTES_FILE" ]; then
-            echo "Fetched official release notes from upstream."
+      - name: Create or update the release
+        run: |
+          set -euo pipefail
+          TITLE="PattNG v$VERSION"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Updating the existing release $TAG"
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --title "$TITLE" \
+              --notes-file notes/notes.md --prerelease="$PRERELEASE"
+            gh release upload "$TAG" release-files/* -R "$GITHUB_REPOSITORY" --clobber
           else
-            echo "." > "$NOTES_FILE"
+            echo "Creating the release $TAG (prerelease=$PRERELEASE)"
+            gh release create "$TAG" release-files/* -R "$GITHUB_REPOSITORY" \
+              --title "$TITLE" --notes-file notes/notes.md \
+              --target "$GITHUB_SHA" --prerelease="$PRERELEASE"
           fi
-
-          if gh release view "$tag" -R "$GH_REPO" >/dev/null 2>&1; then
-            echo "Updating existing release $tag..."
-            gh release edit "$tag" -R "$GH_REPO" --title "$title" $RELEASE_FLAGS --notes-file "$NOTES_FILE"
-            gh release upload "$tag" release-files/* -R "$GH_REPO" --clobber
-          else
-            echo "Creating new release for $tag with $RELEASE_FLAGS..."
-            gh release create "$tag" release-files/* \
-              -R "$GH_REPO" \
-              --title "$title" \
-              --notes-file "$NOTES_FILE" \
-              $RELEASE_FLAGS
-          fi
-          echo "Successfully published release: $tag"
+          echo "Published: $TAG"
